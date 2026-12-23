@@ -44,7 +44,7 @@ The `run` subcommand lets you trace commands like `pytest` instead of a single s
 oracletrace run [options] -- pytest [pytest-args...]
 ```
 
-All standard OracleTrace options (`--json`, `--csv`, `--html`, `--compare`, `--fail-on-regression`, `--threshold`, `--ignore`, `--top`) work with `run`. Use `--` to separate OracleTrace options from the command and its arguments.
+All standard OracleTrace options (`--json`, `--csv`, `--html`, `--compare`, `--fail-on-regression`, `--threshold`, `--ignore`, `--top`, `--repeat`) work with `run`. Use `--` to separate OracleTrace options from the command and its arguments.
 
 Example:
 
@@ -56,8 +56,9 @@ oracletrace run --json trace.json -- pytest tests/ -x -v
 
 - OracleTrace starts tracing, then calls `pytest.main()` in-process with the provided arguments
 - Trace data is captured across all user code exercised by the test suite
+- When `--repeat N` (`N > 1`) is specified, the command runs `N` times and trace timings/call counts are aggregated by median across runs (skipping the single-run summary table, matching script mode)
 - If `--fail-on-regression` is set and a regression is detected, the exit code is `2` regardless of the pytest exit code
-- If no regression is detected, the pytest exit code is propagated
+- If no regression is detected, the command's exit code is propagated (if any repeated run exits non-zero, that exit code is returned)
 
 ## Managing baselines
 
@@ -244,10 +245,10 @@ This separates baseline creation from pull request validation and makes the comp
 
 ```bash
 # Generate baseline from a stable branch
-oracletrace run --json baseline.json -- pytest tests/ -q
+oracletrace run --repeat 5 --json baseline.json -- pytest tests/ -q
 
 # Compare in a PR pipeline
-oracletrace run --json current.json --compare baseline.json --fail-on-regression --threshold 25 -- pytest tests/ -q
+oracletrace run --repeat 5 --json current.json --compare baseline.json --fail-on-regression --threshold 25 -- pytest tests/ -q
 ```
 
 This enables OracleTrace to act as a performance guardrail in test pipelines without modifying test code.

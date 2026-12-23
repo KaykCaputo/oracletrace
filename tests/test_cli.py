@@ -806,6 +806,139 @@ def test_run_pytest_propagates_pytest_exit_code(monkeypatch, empty_trace_data):
     assert exit_code == 1
 
 
+def test_run_pytest_repeat_runs_multiple_times_and_aggregates(monkeypatch, tmp_path):
+    run_datasets = [
+        TracerData(
+            metadata=TracerMetadata(root_path="/project", total_functions=1, total_execution_time=0.10),
+            functions=[FunctionData(name="app.py:work", call_count=2, total_time=0.04, avg_time=0.02)],
+        ),
+        TracerData(
+            metadata=TracerMetadata(root_path="/project", total_functions=1, total_execution_time=0.30),
+            functions=[FunctionData(name="app.py:work", call_count=6, total_time=0.12, avg_time=0.02)],
+        ),
+        TracerData(
+            metadata=TracerMetadata(root_path="/project", total_functions=1, total_execution_time=0.20),
+            functions=[FunctionData(name="app.py:work", call_count=4, total_time=0.08, avg_time=0.02)],
+        ),
+    ]
+    tracers: list[FakeTracer] = []
+
+    def tracer_factory(root, ignore_patterns):
+        fake = FakeTracer(root, ignore_patterns, run_datasets[len(tracers)])
+        tracers.append(fake)
+        return fake
+
+    monkeypatch.setattr(cli, "Tracer", tracer_factory)
+
+    pytest_calls: list = []
+
+    def fake_pytest_main(args=None):
+        pytest_calls.append(args)
+        return 0
+
+    monkeypatch.setattr(pytest, "main", fake_pytest_main)
+
+    out_json = tmp_path / "out.json"
+    exit_code = _run_cli(
+        monkeypatch,
+        ["oracletrace", "run", "--repeat", "3", "--json", str(out_json), "--", "pytest", "-q"],
+    )
+
+    assert exit_code == 0
+    assert pytest_calls == [["-q"], ["-q"], ["-q"]]
+    assert len(tracers) == 3
+    assert all(t.started and t.stopped for t in tracers)
+    # Matches script --repeat semantics: show_results is skipped when runs > 1
+    assert all(t.show_results_calls == [] for t in tracers)
+
+    exported = TracerData.from_dict(json.loads(out_json.read_text(encoding="utf-8")))
+    assert exported.metadata.total_execution_time == pytest.approx(0.20)
+    assert len(exported.functions) == 1
+    assert exported.functions[0].name == "app.py:work"
+    assert exported.functions[0].total_time == pytest.approx(0.08)
+    assert exported.functions[0].call_count == 4
+
+
+def test_run_pytest_repeat_one_behaves_like_default(monkeypatch, empty_trace_data):
+    tracers: list[FakeTracer] = []
+
+    def tracer_factory(root, ignore_patterns):
+        fake = FakeTracer(root, ignore_patterns, empty_trace_data)
+        tracers.append(fake)
+        return fake
+
+    monkeypatch.setattr(cli, "Tracer", tracer_factory)
+    monkeypatch.setattr(pytest, "main", lambda args=None: 0)
+
+    exit_code = _run_cli(monkeypatch, ["oracletrace", "run", "--repeat", "1", "--", "pytest"])
+
+    assert exit_code == 0
+    assert len(tracers) == 1
+    assert tracers[0].show_results_calls == [None]
+
+
+def test_run_rejects_invalid_repeat(monkeypatch, capsys):
+    called = False
+
+    def fake_pytest_main(args=None):
+        nonlocal called
+        called = True
+        return 0
+
+    monkeypatch.setattr(pytest, "main", fake_pytest_main)
+
+    exit_code = _run_cli(monkeypatch, ["oracletrace", "run", "--repeat", "0", "--", "pytest"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert "argument --repeat: invalid int value" in captured.err
+    assert called is False
+
+
+def test_run_pytest_repeat_exit_code_precedence(monkeypatch, tmp_path):
+    baseline_data = TracerData(
+        metadata=TracerMetadata(root_path="/project", total_functions=1, total_execution_time=0.10),
+        functions=[FunctionData(name="app.py:work", call_count=2, total_time=0.05, avg_time=0.025)],
+    )
+    regressed_data = TracerData(
+        metadata=TracerMetadata(root_path="/project", total_functions=1, total_execution_time=0.20),
+        functions=[FunctionData(name="app.py:work", call_count=2, total_time=0.15, avg_time=0.075)],
+    )
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(json.dumps(asdict(baseline_data), default=set_default), encoding="utf-8")
+
+    # 1) Pytest fails on first run, passes on second -> non-zero pytest exit code preserved
+    monkeypatch.setattr(cli, "Tracer", lambda root, ignore_patterns: FakeTracer(root, ignore_patterns, baseline_data))
+    exit_codes = iter([1, 0])
+    monkeypatch.setattr(pytest, "main", lambda args=None: next(exit_codes))
+
+    rc_pytest_fail = _run_cli(
+        monkeypatch,
+        ["oracletrace", "run", "--repeat", "2", "--", "pytest"],
+    )
+    assert rc_pytest_fail == 1
+
+    # 2) Pytest fails AND regression detected -> exit code 2 takes precedence
+    monkeypatch.setattr(cli, "Tracer", lambda root, ignore_patterns: FakeTracer(root, ignore_patterns, regressed_data))
+    monkeypatch.setattr(pytest, "main", lambda args=None: 1)
+
+    rc_regression = _run_cli(
+        monkeypatch,
+        [
+            "oracletrace",
+            "run",
+            "--repeat",
+            "2",
+            "--compare",
+            str(baseline_file),
+            "--fail-on-regression",
+            "--",
+            "pytest",
+        ],
+    )
+    assert rc_regression == 2
+
+
 def test_baseline_save_traces_script_and_writes_json(monkeypatch, tmp_path, trace_data, capsys):
     target = tmp_path / "target.py"
     target.write_text("print('hello')\n", encoding="utf-8")
