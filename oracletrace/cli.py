@@ -10,7 +10,7 @@ from statistics import median
 from dataclasses import asdict
 from importlib.metadata import version
 from argparse import ArgumentParser, Namespace
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from json import JSONDecodeError
 
 from .reporters import generate_html_report, generate_markdown_report
@@ -256,21 +256,6 @@ def _compare_files(args: Namespace) -> int:
     return 0
 
 
-def _init_tracer(args: Namespace) -> Tuple[Optional[int], Optional[Tracer]]:
-    top, err = _validate_top(args.top)
-    if err is not None:
-        return err, None
-    args.top = top
-
-    ignore_patterns, err = _compile_ignore_patterns(args.ignore)
-    if err is not None:
-        return err, None
-
-    tracer = Tracer(os.getcwd(), ignore_patterns=ignore_patterns)
-    tracer.start()
-    return None, tracer
-
-
 def _finish_trace(tracer: Tracer, args: Namespace) -> Optional[int]:
     data = tracer.get_trace_data()
     err, comparison = _load_comparison(data, args)
@@ -278,6 +263,59 @@ def _finish_trace(tracer: Tracer, args: Namespace) -> Optional[int]:
         return err
     _export_results(data, args, comparison)
     tracer.show_results(args.top)
+    if comparison is not None:
+        return _report_comparison(comparison, args)
+    return None
+
+
+def _aggregate_repeated_runs(
+    runs: int,
+    run_once: Callable[[], Tuple[Tracer, TracerData, int]],
+) -> Tuple[TracerData, Optional[Tracer], int]:
+    """Run ``run_once`` ``runs`` times and median-aggregate when ``runs > 1``."""
+    if runs == 1:
+        tracer, data, exit_code = run_once()
+        return data, tracer, exit_code
+
+    aggs: Dict[str, FunctionAggregate] = {}
+    wall_times: List[float] = []
+    last_data: Optional[TracerData] = None
+    final_exit: int = 0
+
+    for _ in range(runs):
+        _, run_data, run_exit = run_once()
+        last_data = run_data
+        if run_exit != 0:
+            final_exit = run_exit
+        wall_times.append(run_data.metadata.total_execution_time)
+        for function_data in run_data.functions:
+            if function_data.name not in aggs:
+                aggs[function_data.name] = FunctionAggregate(name=function_data.name)
+            aggs[function_data.name].add(function_data)
+
+    assert last_data is not None
+    aggregated = TracerData(
+        metadata=TracerMetadata(
+            root_path=last_data.metadata.root_path,
+            total_functions=len(aggs),
+            total_execution_time=median(wall_times),
+        ),
+        functions=[agg.to_function_data() for agg in aggs.values()],
+    )
+    return aggregated, None, final_exit
+
+
+def _finalize_trace_data(
+    data: TracerData, tracer: Optional[Tracer], args: Namespace
+) -> Optional[int]:
+    """Export, optionally display, and compare trace data."""
+    if tracer is not None:
+        return _finish_trace(tracer, args)
+
+    err, comparison = _load_comparison(data, args)
+    if err is not None:
+        return err
+    _export_results(data, args, comparison)
     if comparison is not None:
         return _report_comparison(comparison, args)
     return None
@@ -330,33 +368,7 @@ def _trace_script(
             _tracer.stop()
         return _tracer, _tracer.get_trace_data(), script_exit
 
-    runs: int = args.repeat
-
-    if runs > 1:
-        aggs: Dict[str, FunctionAggregate] = {}
-        wall_times: List[float] = []
-        data: TracerData
-        script_exit: int = 0
-
-        for _ in range(runs):
-            _, data, script_exit = run_trace()
-            wall_times.append(data.metadata.total_execution_time)
-            for function_data in data.functions:
-                if function_data.name not in aggs:
-                    aggs[function_data.name] = FunctionAggregate(name=function_data.name)
-                aggs[function_data.name].add(function_data)
-
-        data = TracerData(
-            metadata=TracerMetadata(
-                root_path=data.metadata.root_path,
-                total_functions=len(aggs),
-                total_execution_time=median(wall_times),
-            ),
-            functions=[agg.to_function_data() for agg in aggs.values()],
-        )
-        return None, data, None, script_exit
-
-    tracer, data, script_exit = run_trace()
+    data, tracer, script_exit = _aggregate_repeated_runs(args.repeat, run_trace)
     return None, data, tracer, script_exit
 
 
@@ -382,18 +394,7 @@ def _run_target() -> int:
         return err
 
     assert data is not None
-    if tracer is None:
-        err, comparison = _load_comparison(data, args)
-        if err is not None:
-            return err
-        _export_results(data, args, comparison)
-        if comparison is not None:
-            gate = _report_comparison(comparison, args)
-            if gate is not None:
-                return gate
-        return script_exit
-
-    exit_code = _finish_trace(tracer, args)
+    exit_code = _finalize_trace_data(data, tracer, args)
     return exit_code if exit_code is not None else script_exit
 
 
@@ -480,20 +481,38 @@ def _run_command(argv: List[str]) -> int:
         )
         return 1
 
-    err, tracer = _init_tracer(parsed)
+    top, err = _validate_top(parsed.top)
     if err is not None:
         return err
-    assert tracer is not None
+    parsed.top = top
+
+    repeat, err = _validate_repeat(parsed.repeat)
+    if err is not None:
+        return err
+    parsed.repeat = repeat
+
+    ignore_patterns, err = _compile_ignore_patterns(parsed.ignore)
+    if err is not None:
+        return err
+
+    root: str = os.getcwd()
+
+    def run_once() -> Tuple[Tracer, TracerData, int]:
+        _tracer: Tracer = Tracer(root, ignore_patterns=ignore_patterns)
+        _tracer.start()
+        try:
+            cmd_exit: int = execute_command(parsed.command)
+        finally:
+            _tracer.stop()
+        return _tracer, _tracer.get_trace_data(), cmd_exit
 
     try:
-        program_exit: int = execute_command(parsed.command)
+        data, tracer, program_exit = _aggregate_repeated_runs(parsed.repeat, run_once)
     except UnsupportedCommandError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    finally:
-        tracer.stop()
 
-    exit_code = _finish_trace(tracer, parsed)
+    exit_code = _finalize_trace_data(data, tracer, parsed)
     return exit_code if exit_code is not None else program_exit
 
 
