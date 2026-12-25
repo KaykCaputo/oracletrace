@@ -17,6 +17,7 @@ from .reporters import generate_html_report, generate_markdown_report
 from .runner import execute_command, UnsupportedCommandError
 from .compare import compare_traces, ComparisonData
 from .display import print_comparison
+from .git_baseline import GitBaselineError, get_baseline_from_git
 from .tracer import Tracer, TracerData, TracerMetadata, FunctionData, FunctionAggregate
 
 
@@ -76,6 +77,16 @@ _BASE_PARSER.add_argument("--csv", help="Export trace result to CSV file")
 _BASE_PARSER.add_argument("--html", help="Export trace result to interactive HTML file")
 _BASE_PARSER.add_argument("--markdown", help="Export a Markdown report (PR-comment / CI-summary ready)")
 _BASE_PARSER.add_argument("--compare", help="Compare against previous trace JSON")
+_BASE_PARSER.add_argument(
+    "--get-baseline-from-branch",
+    metavar="BRANCH",
+    help="Retrieve or generate a baseline trace from a Git branch and compare against it",
+)
+_BASE_PARSER.add_argument(
+    "--get-baseline-from-commit",
+    metavar="COMMIT",
+    help="Retrieve or generate a baseline trace from a Git commit and compare against it",
+)
 _BASE_PARSER.add_argument(
     "--ignore",
     metavar="REGEX",
@@ -171,14 +182,65 @@ def _export_results(
         print(f"Markdown report generated: {os.path.abspath(args.markdown)}")
 
 
+def _validate_baseline_sources(args: Namespace) -> Optional[int]:
+    sources = [
+        flag
+        for flag, value in (
+            ("--compare", getattr(args, "compare", None)),
+            ("--get-baseline-from-branch", getattr(args, "get_baseline_from_branch", None)),
+            ("--get-baseline-from-commit", getattr(args, "get_baseline_from_commit", None)),
+        )
+        if value
+    ]
+    if len(sources) > 1:
+        print(
+            f"error: cannot combine {', '.join(sources)}; specify only one baseline source.",
+            file=sys.stderr,
+        )
+        return 1
+    return None
+
+
 def _load_comparison(
-    data: TracerData, args: Namespace
+    data: TracerData,
+    args: Namespace,
+    *,
+    target: Optional[str] = None,
+    command: Optional[List[str]] = None,
 ) -> Tuple[Optional[int], Optional[ComparisonData]]:
-    """Load the --compare baseline and run the comparison. Returns
-    (error_code, None) on any failure, (None, None) when no baseline was
-    requested, or (None, comparison) on success. Pure of side effects
-    beyond printing errors — the display and the exit-code gate live in the
-    caller so exports can reuse the same comparison."""
+    """Load the requested baseline (--compare or Git ref) and run the
+    comparison. Returns (error_code, None) on any failure, (None, None) when no
+    baseline was requested, or (None, comparison) on success. Pure of side
+    effects beyond printing errors — the display and the exit-code gate live in
+    the caller so exports can reuse the same comparison."""
+    err = _validate_baseline_sources(args)
+    if err is not None:
+        return err, None
+
+    branch = getattr(args, "get_baseline_from_branch", None)
+    commit = getattr(args, "get_baseline_from_commit", None)
+
+    if branch or commit:
+        try:
+            old_data: TracerData = get_baseline_from_git(
+                cwd=os.getcwd(),
+                branch=branch,
+                commit=commit,
+                target=target,
+                command=command,
+                ignore_patterns=getattr(args, "ignore", None),
+                repeat=getattr(args, "repeat", 1) or 1,
+            )
+        except GitBaselineError as e:
+            print(f"Git baseline error: {e}", file=sys.stderr)
+            return 1, None
+        comparison_result: ComparisonData = compare_traces(
+            old_data,
+            data,
+            threshold=args.threshold,
+        )
+        return None, comparison_result
+
     if not args.compare:
         return None, None
 
@@ -197,12 +259,12 @@ def _load_comparison(
         return 1, None
 
     try:
-        old_data: TracerData = TracerData.from_dict(loaded_data)
+        old_data = TracerData.from_dict(loaded_data)
     except (KeyError, TypeError, ValueError) as e:
         print(f"Compare file has invalid schema: {e}", file=sys.stderr)
         return 1, None
 
-    comparison_result: ComparisonData = compare_traces(
+    comparison_result = compare_traces(
         old_data,
         data,
         threshold=args.threshold,
@@ -256,9 +318,15 @@ def _compare_files(args: Namespace) -> int:
     return 0
 
 
-def _finish_trace(tracer: Tracer, args: Namespace) -> Optional[int]:
+def _finish_trace(
+    tracer: Tracer,
+    args: Namespace,
+    *,
+    target: Optional[str] = None,
+    command: Optional[List[str]] = None,
+) -> Optional[int]:
     data = tracer.get_trace_data()
-    err, comparison = _load_comparison(data, args)
+    err, comparison = _load_comparison(data, args, target=target, command=command)
     if err is not None:
         return err
     _export_results(data, args, comparison)
@@ -306,13 +374,18 @@ def _aggregate_repeated_runs(
 
 
 def _finalize_trace_data(
-    data: TracerData, tracer: Optional[Tracer], args: Namespace
+    data: TracerData,
+    tracer: Optional[Tracer],
+    args: Namespace,
+    *,
+    target: Optional[str] = None,
+    command: Optional[List[str]] = None,
 ) -> Optional[int]:
     """Export, optionally display, and compare trace data."""
     if tracer is not None:
-        return _finish_trace(tracer, args)
+        return _finish_trace(tracer, args, target=target, command=command)
 
-    err, comparison = _load_comparison(data, args)
+    err, comparison = _load_comparison(data, args, target=target, command=command)
     if err is not None:
         return err
     _export_results(data, args, comparison)
@@ -389,12 +462,16 @@ def _run_target() -> int:
 
     args: Namespace = parser.parse_args()
 
+    err = _validate_baseline_sources(args)
+    if err is not None:
+        return err
+
     err, data, tracer, script_exit = _trace_script(args.target, args)
     if err is not None:
         return err
 
     assert data is not None
-    exit_code = _finalize_trace_data(data, tracer, args)
+    exit_code = _finalize_trace_data(data, tracer, args, target=args.target)
     return exit_code if exit_code is not None else script_exit
 
 
@@ -481,6 +558,10 @@ def _run_command(argv: List[str]) -> int:
         )
         return 1
 
+    err = _validate_baseline_sources(parsed)
+    if err is not None:
+        return err
+
     top, err = _validate_top(parsed.top)
     if err is not None:
         return err
@@ -512,7 +593,7 @@ def _run_command(argv: List[str]) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
-    exit_code = _finalize_trace_data(data, tracer, parsed)
+    exit_code = _finalize_trace_data(data, tracer, parsed, command=parsed.command)
     return exit_code if exit_code is not None else program_exit
 
 
